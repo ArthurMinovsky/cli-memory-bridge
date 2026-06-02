@@ -2,12 +2,12 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
 use cli_memory_core::{
-    ProviderKind,
     models::{MessageRole, TranscriptMessage},
+    ProviderKind,
 };
 use serde_json::Value;
 
-use super::{ImportedTranscript, message_role};
+use super::{message_role, ImportedTranscript};
 
 pub fn import_claude(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
     let path = path.as_ref();
@@ -30,6 +30,14 @@ pub fn import_claude(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or(conversation_id);
+
+        // Skip noise event types
+        match line.get("type").and_then(Value::as_str) {
+            Some(
+                "progress" | "file-history-snapshot" | "system" | "queue-operation" | "last-prompt",
+            ) => continue,
+            _ => {}
+        }
 
         let Some(message) = line.get("message") else {
             continue;
@@ -74,7 +82,10 @@ pub fn import_claude(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
     })
 }
 
-fn extract_claude_messages(content: &[Value], default_role: &str) -> Result<Vec<(MessageRole, String)>> {
+fn extract_claude_messages(
+    content: &[Value],
+    default_role: &str,
+) -> Result<Vec<(MessageRole, String)>> {
     let mut messages = Vec::new();
 
     for block in content {
@@ -94,29 +105,84 @@ fn extract_claude_messages(content: &[Value], default_role: &str) -> Result<Vec<
             }
             Some("tool_use") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let payload = block
-                    .get("input")
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .context("failed to serialize Claude tool input")?
-                    .unwrap_or_else(|| "{}".to_owned());
-                messages.push((MessageRole::Tool, format!("{name}: {payload}")));
+                let summary = summarize_tool_input(name, block.get("input"));
+                messages.push((MessageRole::Tool, format!("{name}: {summary}")));
             }
             Some("tool_result") => {
-                let text = block
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if !text.is_empty() {
-                    messages.push((MessageRole::Tool, text.to_owned()));
-                }
+                // Tool results often contain raw file contents, command output, or hook text.
+                // Keep the tool call summary instead.
             }
             _ => {}
         }
     }
 
     Ok(messages)
+}
+
+fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
+    let Some(input) = input else {
+        return String::new();
+    };
+    match name {
+        "Bash" | "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "Read" | "read" | "View" | "view" => input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "Edit" | "edit" | "Write" | "write" => input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "Grep" | "grep" | "rg" => input
+            .get("pattern")
+            .or_else(|| input.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "Glob" | "glob" => input
+            .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "Agent" | "agent" => input
+            .get("task")
+            .or_else(|| input.get("prompt"))
+            .and_then(Value::as_str)
+            .map(|text| truncate_str(text, 200))
+            .unwrap_or_default(),
+        _ => {
+            // For MCP tools and others, try common keys
+            input
+                .get("query")
+                .or_else(|| input.get("command"))
+                .or_else(|| input.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        }
+    }
+}
+
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_owned()
+    } else {
+        let end = s
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= max_len)
+            .last()
+            .unwrap_or(0);
+        format!("{}...", &s[..end])
+    }
 }
 
 fn path_stem(path: &Path) -> String {

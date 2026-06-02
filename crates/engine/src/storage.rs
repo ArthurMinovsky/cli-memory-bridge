@@ -1,12 +1,16 @@
-use std::{io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use cli_memory_core::{
-    ProviderKind,
     models::{ConversationTranscript, MessageRole},
+    ProviderKind,
 };
-use rusqlite::{Connection, params, types::Type};
+use rusqlite::{params, types::Type, Connection};
 use serde_json::Value;
 
 use crate::checkpoints::Checkpoint;
@@ -58,6 +62,12 @@ pub struct ConversationStateRow {
 pub struct SourceLocationRow {
     pub provider: ProviderKind,
     pub source_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConversationContentLine {
+    role: MessageRole,
+    content: String,
 }
 
 impl Storage {
@@ -201,13 +211,11 @@ impl Storage {
     }
 
     pub fn forget_conversation(&self, provider: ProviderKind, resume_hash: &str) -> Result<bool> {
-        let conversation = self
-            .connection
-            .query_row(
-                "SELECT conversation_id FROM conversations WHERE provider = ?1 AND resume_hash = ?2",
-                params![provider.as_slug(), resume_hash],
-                |row| row.get::<_, String>(0),
-            );
+        let conversation = self.connection.query_row(
+            "SELECT conversation_id FROM conversations WHERE provider = ?1 AND resume_hash = ?2",
+            params![provider.as_slug(), resume_hash],
+            |row| row.get::<_, String>(0),
+        );
 
         let conversation_id = match conversation {
             Ok(value) => value,
@@ -312,7 +320,9 @@ impl Storage {
 
     pub fn count_message_embeddings(&self) -> Result<i64> {
         self.connection
-            .query_row("SELECT COUNT(*) FROM message_embeddings", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM message_embeddings", [], |row| {
+                row.get(0)
+            })
             .context("failed to count message embeddings")
     }
 
@@ -325,7 +335,8 @@ impl Storage {
                 |row| row.get(0),
             )
             .context("failed to read schema version")?;
-        raw.parse::<i64>().context("schema version is not a valid integer")
+        raw.parse::<i64>()
+            .context("schema version is not a valid integer")
     }
 
     pub fn list_messages(&self) -> Result<Vec<MessageRow>> {
@@ -528,17 +539,15 @@ impl Storage {
     }
 
     pub fn resume_bundle(&self, resume_hash: &str) -> Result<Option<String>> {
-        let conversation = self
-            .connection
-            .query_row(
-                "SELECT c.provider, c.conversation_id
+        let conversation = self.connection.query_row(
+            "SELECT c.provider, c.conversation_id
                  FROM conversations c
                  LEFT JOIN conversation_states cs
                     ON cs.provider = c.provider AND cs.conversation_id = c.conversation_id
                  WHERE (c.resume_hash = ?1 OR c.conversation_id = ?1) AND cs.forgotten_at IS NULL",
-                params![resume_hash],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            );
+            params![resume_hash],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        );
 
         let (provider, conversation_id) = match conversation {
             Ok(value) => value,
@@ -558,65 +567,122 @@ impl Storage {
 
         let rows = statement
             .query_map(params![&provider, &conversation_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let role_slug: String = row.get(0)?;
+                let role = parse_message_role(&role_slug).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+                })?;
+                Ok(ConversationContentLine {
+                    role,
+                    content: row.get(1)?,
+                })
             })
             .context("failed to query resumed messages")?;
 
-        let mut lines = Vec::new();
+        let mut messages = Vec::new();
         for row in rows {
-            let (role, content) = row?;
-            lines.push(format!("{role}: {content}"));
+            messages.push(row?);
         }
 
-        if lines.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(lines.join("\n")))
+        Ok(render_extracted_conversation_bundle(&messages))
     }
 
     pub fn search_conversations(&self, query: &str, limit: usize) -> Result<Vec<String>> {
-        let terms: Vec<String> = query.split_whitespace().map(|s| format!("%{}%", s)).collect();
-        let limit = i64::try_from(limit).context("search limit is too large")?;
-
-        let mut sql = String::from(
-            "SELECT DISTINCT m.provider, m.conversation_id, m.content
-             FROM messages m
-             LEFT JOIN conversation_states cs
-                ON cs.provider = m.provider AND cs.conversation_id = m.conversation_id
-             WHERE cs.forgotten_at IS NULL",
-        );
-
-        for i in 0..terms.len() {
-            sql.push_str(&format!(" AND m.content LIKE ?{}", i + 1));
+        let bundles = self.matching_conversation_bundles(query)?;
+        if limit == 0 {
+            return Ok(Vec::new());
         }
 
-        sql.push_str(&format!(" ORDER BY m.provider ASC, m.conversation_id ASC LIMIT ?{}", terms.len() + 1));
+        Ok(bundles
+            .into_iter()
+            .take(limit)
+            .map(|(provider, conversation_id, bundle)| {
+                format!(
+                    "[{provider}:{conversation_id}] {}",
+                    compact_search_bundle(&bundle)
+                )
+            })
+            .collect())
+    }
+
+    pub fn search_conversation_bundles(&self, query: &str, limit: usize) -> Result<Vec<String>> {
+        let bundles = self.matching_conversation_bundles(query)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        Ok(bundles
+            .into_iter()
+            .take(limit)
+            .map(|(provider, conversation_id, bundle)| {
+                format!("[{provider}:{conversation_id}]\n{bundle}")
+            })
+            .collect())
+    }
+
+    fn matching_conversation_bundles(
+        &self,
+        query: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let terms = query
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut statement = self
             .connection
-            .prepare(&sql)
+            .prepare(
+                "SELECT m.provider, m.conversation_id, m.role, m.content
+                 FROM messages m
+                 LEFT JOIN conversation_states cs
+                    ON cs.provider = m.provider AND cs.conversation_id = m.conversation_id
+                 WHERE cs.forgotten_at IS NULL
+                 ORDER BY m.provider ASC, m.conversation_id ASC, m.id ASC",
+            )
             .context("failed to prepare conversation search query")?;
 
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        for term in &terms {
-            params_vec.push(term);
-        }
-        params_vec.push(&limit);
-
         let rows = statement
-            .query_map(rusqlite::params_from_iter(params_vec), |row| {
-                Ok(format!(
-                    "[{}:{}] {}",
+            .query_map([], |row| {
+                let role_slug: String = row.get(2)?;
+                let role = parse_message_role(&role_slug).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
+                })?;
+                Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    ConversationContentLine {
+                        role,
+                        content: row.get(3)?,
+                    },
                 ))
             })
             .context("failed to query conversation search results")?;
 
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("failed to read conversation search results")
+        let mut conversations = BTreeMap::new();
+        for row in rows {
+            let (provider, conversation_id, message) = row?;
+            conversations
+                .entry((provider, conversation_id))
+                .or_insert_with(Vec::new)
+                .push(message);
+        }
+
+        let mut results = Vec::new();
+        for ((provider, conversation_id), messages) in conversations {
+            let Some(bundle) = render_extracted_conversation_bundle(&messages) else {
+                continue;
+            };
+            let searchable = bundle.to_lowercase();
+            if !terms.iter().all(|term| searchable.contains(term)) {
+                continue;
+            }
+
+            results.push((provider, conversation_id, bundle));
+        }
+
+        Ok(results)
     }
 
     pub fn conversation_states(&self) -> Result<Vec<ConversationStateRow>> {
@@ -688,13 +754,11 @@ impl Storage {
     }
 
     pub fn delete_history(&self, provider: ProviderKind, resume_hash: &str) -> Result<bool> {
-        let conversation = self
-            .connection
-            .query_row(
-                "SELECT conversation_id FROM conversations WHERE provider = ?1 AND resume_hash = ?2",
-                params![provider.as_slug(), resume_hash],
-                |row| row.get::<_, String>(0),
-            );
+        let conversation = self.connection.query_row(
+            "SELECT conversation_id FROM conversations WHERE provider = ?1 AND resume_hash = ?2",
+            params![provider.as_slug(), resume_hash],
+            |row| row.get::<_, String>(0),
+        );
 
         let conversation_id = match conversation {
             Ok(value) => value,
@@ -742,9 +806,7 @@ fn parse_updated_at(value: String) -> rusqlite::Result<DateTime<Utc>> {
 }
 
 fn parse_optional_updated_at(value: Option<String>) -> rusqlite::Result<Option<DateTime<Utc>>> {
-    value
-        .map(parse_updated_at)
-        .transpose()
+    value.map(parse_updated_at).transpose()
 }
 
 fn message_role_slug(role: MessageRole) -> &'static str {
@@ -753,6 +815,114 @@ fn message_role_slug(role: MessageRole) -> &'static str {
         MessageRole::User => "user",
         MessageRole::Assistant => "assistant",
         MessageRole::Tool => "tool",
+    }
+}
+
+fn render_extracted_conversation_bundle(messages: &[ConversationContentLine]) -> Option<String> {
+    let selected = extracted_message_indices(messages);
+    if selected.is_empty() {
+        return None;
+    }
+
+    Some(
+        selected
+            .into_iter()
+            .map(|index| {
+                let message = &messages[index];
+                format!("{}: {}", message_role_slug(message.role), message.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize> {
+    let mut selected = BTreeSet::new();
+
+    if let Some(first_user) = messages
+        .iter()
+        .position(|message| message.role == MessageRole::User)
+    {
+        selected.insert(first_user);
+        if let Some(first_reply) = messages
+            .iter()
+            .enumerate()
+            .skip(first_user + 1)
+            .find_map(|(index, message)| (message.role == MessageRole::Assistant).then_some(index))
+        {
+            selected.insert(first_reply);
+        }
+    }
+
+    if let Some(last_user) = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User)
+    {
+        let latest_end = messages
+            .iter()
+            .enumerate()
+            .skip(last_user + 1)
+            .filter_map(|(index, message)| {
+                (message.role == MessageRole::Assistant).then_some(index)
+            })
+            .last()
+            .unwrap_or(last_user);
+        for index in last_user..=latest_end {
+            selected.insert(index);
+        }
+    }
+
+    for (index, message) in messages.iter().enumerate() {
+        if is_signal_message(message) {
+            selected.insert(index);
+        }
+    }
+
+    selected.into_iter().collect()
+}
+
+fn is_signal_message(message: &ConversationContentLine) -> bool {
+    match message.role {
+        MessageRole::Tool => true,
+        MessageRole::System | MessageRole::User | MessageRole::Assistant => {
+            is_signal_content(&message.content)
+        }
+    }
+}
+
+fn is_signal_content(content: &str) -> bool {
+    let normalized = content.trim_start().to_lowercase();
+    normalized.starts_with("skill:")
+        || normalized.starts_with("plan:")
+        || normalized.starts_with("task:")
+        || normalized.starts_with("summary (")
+        || normalized.starts_with("summary:")
+        || normalized.starts_with("# plan")
+        || normalized.starts_with("# task")
+        || normalized.contains("\n# plan")
+        || normalized.contains("\n# task")
+}
+
+fn compact_search_bundle(bundle: &str) -> String {
+    const MAX_LEN: usize = 500;
+
+    let compact = bundle
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    if compact.len() <= MAX_LEN {
+        compact
+    } else {
+        let end = compact
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= MAX_LEN)
+            .last()
+            .unwrap_or(0);
+        format!("{}...", &compact[..end])
     }
 }
 

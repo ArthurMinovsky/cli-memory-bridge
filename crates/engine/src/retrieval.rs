@@ -57,7 +57,11 @@ impl RetrievalService {
             next_id: 1,
         };
         let embedded = storage.list_embedded_messages()?;
-        if !embedded.is_empty() {
+        if !embedded.is_empty()
+            && embedded
+                .iter()
+                .all(|message| message.embedding.len() == service.embedder.dimension())
+        {
             for message in embedded {
                 service.ingest_embedded_message(message)?;
             }
@@ -105,7 +109,7 @@ impl RetrievalService {
     }
 
     pub fn context_bundle(&self, query: &str, char_budget: usize) -> Result<String> {
-        let lines = self.search_lines(query, self.docs.len())?;
+        let lines = self.search_lines(query, context_bundle_search_limit(char_budget, self.docs.len()))?;
         let mut out = String::new();
         for line in lines {
             let separator = if out.is_empty() { "" } else { "\n\n" };
@@ -174,6 +178,30 @@ impl RetrievalService {
     }
 }
 
+fn context_bundle_search_limit(char_budget: usize, total_docs: usize) -> usize {
+    if total_docs == 0 {
+        return 0;
+    }
+
+    let approx_lines = (char_budget / 120).max(1);
+    let candidate_limit = approx_lines.saturating_mul(6).clamp(8, 64);
+    candidate_limit.min(total_docs)
+}
+
 pub fn test_service() -> Result<RetrievalService> {
     RetrievalService::hashing(128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::context_bundle_search_limit;
+
+    #[test]
+    fn context_bundle_search_limit_caps_to_reasonable_candidate_count() {
+        assert_eq!(context_bundle_search_limit(0, 0), 0);
+        assert_eq!(context_bundle_search_limit(10, 2), 2);
+        assert_eq!(context_bundle_search_limit(400, 1_000), 18);
+        assert_eq!(context_bundle_search_limit(1_200, 1_000), 60);
+        assert_eq!(context_bundle_search_limit(20_000, 1_000), 64);
+    }
 }

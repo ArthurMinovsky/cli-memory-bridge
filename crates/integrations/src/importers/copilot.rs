@@ -63,21 +63,45 @@ pub fn import_copilot(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
             }
             Some("assistant.message") => {
                 if let Some(text) = extract_text(&line) {
-                    messages.push(TranscriptMessage {
-                        message_id: format!("msg-{}", messages.len() + 1),
-                        role: MessageRole::Assistant,
-                        content: text,
-                    });
+                    if !text.is_empty() {
+                        messages.push(TranscriptMessage {
+                            message_id: format!("msg-{}", messages.len() + 1),
+                            role: MessageRole::Assistant,
+                            content: text,
+                        });
+                    }
+                }
+                // Extract tool names from toolRequests
+                if let Some(tool_requests) = line
+                    .get("data")
+                    .and_then(|d| d.get("toolRequests"))
+                    .and_then(Value::as_array)
+                {
+                    for req in tool_requests {
+                        let name = req.get("name").and_then(Value::as_str).unwrap_or_default();
+                        if name.is_empty() || name == "report_intent" {
+                            continue;
+                        }
+                        let summary = summarize_copilot_tool(name, req);
+                        messages.push(TranscriptMessage {
+                            message_id: format!("msg-{}", messages.len() + 1),
+                            role: MessageRole::Tool,
+                            content: format!("{name}: {summary}"),
+                        });
+                    }
                 }
             }
-            Some("system.message") => {
-                if let Some(text) = extract_text(&line) {
-                    messages.push(TranscriptMessage {
-                        message_id: format!("msg-{}", messages.len() + 1),
-                        role: MessageRole::System,
-                        content: text,
-                    });
-                }
+            Some("skill.invoked") => {
+                let skill_name = line
+                    .get("data")
+                    .and_then(|d| d.get("skillName").or_else(|| d.get("name")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("skill");
+                messages.push(TranscriptMessage {
+                    message_id: format!("msg-{}", messages.len() + 1),
+                    role: MessageRole::Tool,
+                    content: format!("skill: {skill_name}"),
+                });
             }
             _ => {}
         }
@@ -137,4 +161,45 @@ fn extract_text(line: &Value) -> Option<String> {
     }
 
     None
+}
+
+fn summarize_copilot_tool(name: &str, req: &Value) -> String {
+    let args = req.get("arguments");
+    match name {
+        "bash" | "read_bash" => args
+            .and_then(|a| a.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "view" => args
+            .and_then(|a| a.get("path").or_else(|| a.get("file")))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "glob" => args
+            .and_then(|a| a.get("pattern"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "rg" => args
+            .and_then(|a| a.get("pattern").or_else(|| a.get("query")))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "apply_patch" => "patch".to_owned(),
+        "skill" => args
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => args
+            .and_then(|a| {
+                a.get("query")
+                    .or_else(|| a.get("command"))
+                    .or_else(|| a.get("path"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
 }

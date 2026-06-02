@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result};
 use cli_memory_core::{
     ProviderKind,
-    models::TranscriptMessage,
+    models::{MessageRole, TranscriptMessage},
 };
 use serde_json::Value;
 
@@ -35,33 +35,75 @@ pub fn import_codex(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
                     .or(conversation_id);
             }
             Some("response_item") => {
-                let payload = line.get("payload").context("Codex response_item missing payload")?;
-                if payload.get("type").and_then(Value::as_str) != Some("message") {
-                    continue;
+                let payload = line
+                    .get("payload")
+                    .context("Codex response_item missing payload")?;
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        let Some(role) = payload.get("role").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(role) = message_role(role) else {
+                            continue;
+                        };
+
+                        let text = payload
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|content| extract_codex_text(content))
+                            .unwrap_or_default();
+
+                        if text.is_empty() {
+                            continue;
+                        }
+
+                        messages.push(TranscriptMessage {
+                            message_id: format!("msg-{}", messages.len() + 1),
+                            role,
+                            content: text,
+                        });
+                    }
+                    Some("function_call") => {
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let summary = summarize_codex_tool(name, payload.get("arguments"));
+                        if !summary.is_empty() {
+                            messages.push(TranscriptMessage {
+                                message_id: format!("msg-{}", messages.len() + 1),
+                                role: MessageRole::Tool,
+                                content: format!("{name}: {summary}"),
+                            });
+                        }
+                    }
+                    Some("custom_tool_call") => {
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        messages.push(TranscriptMessage {
+                            message_id: format!("msg-{}", messages.len() + 1),
+                            role: MessageRole::Tool,
+                            content: name.to_owned(),
+                        });
+                    }
+                    Some("web_search_call") => {
+                        let query = payload
+                            .get("action")
+                            .and_then(|a| a.get("query"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !query.is_empty() {
+                            messages.push(TranscriptMessage {
+                                message_id: format!("msg-{}", messages.len() + 1),
+                                role: MessageRole::Tool,
+                                content: format!("web_search: {query}"),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
-
-                let Some(role) = payload.get("role").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(role) = message_role(role) else {
-                    continue;
-                };
-
-                let text = payload
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(|content| extract_codex_text(content))
-                    .unwrap_or_default();
-
-                if text.is_empty() {
-                    continue;
-                }
-
-                messages.push(TranscriptMessage {
-                    message_id: format!("msg-{}", messages.len() + 1),
-                    role,
-                    content: text,
-                });
             }
             _ => {}
         }
@@ -86,6 +128,59 @@ fn extract_codex_text(content: &[Value]) -> String {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn summarize_codex_tool(name: &str, arguments: Option<&Value>) -> String {
+    let Some(arguments) = arguments else {
+        return String::new();
+    };
+    // Codex function_call arguments are a JSON string, not a parsed object
+    let args_str = arguments.as_str().unwrap_or_default();
+    let parsed: Result<Value, _> = serde_json::from_str(args_str);
+    let parsed = match parsed {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+
+    match name {
+        "exec_command" => parsed
+            .get("cmd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        "apply_patch" | "write_stdin" | "send_input" => name.to_owned(),
+        "spawn_agent" | "wait_agent" | "close_agent" => {
+            let id = parsed
+                .get("agent_id")
+                .or_else(|| parsed.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if id.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}({id})")
+            }
+        }
+        "update_plan" => {
+            let title = parsed
+                .get("title")
+                .or_else(|| parsed.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if title.is_empty() {
+                name.to_owned()
+            } else {
+                format!("plan: {title}")
+            }
+        }
+        _ => parsed
+            .get("query")
+            .or_else(|| parsed.get("url"))
+            .or_else(|| parsed.get("cmd"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
 }
 
 fn path_stem(path: &Path) -> String {

@@ -2,12 +2,12 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
 use cli_memory_core::{
-    ProviderKind,
     models::{MessageRole, TranscriptMessage},
+    ProviderKind,
 };
 use serde_json::Value;
 
-use super::{ImportedTranscript, path_stem};
+use super::{path_stem, ImportedTranscript};
 
 pub fn import_gemini(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
     let path = path.as_ref();
@@ -24,8 +24,12 @@ pub fn import_gemini(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
 }
 
 fn import_gemini_json(path: &Path, content: &str) -> Result<ImportedTranscript> {
-    let root: Value = serde_json::from_str(content)
-        .with_context(|| format!("failed to parse Gemini JSON transcript in {}", path.display()))?;
+    let root: Value = serde_json::from_str(content).with_context(|| {
+        format!(
+            "failed to parse Gemini JSON transcript in {}",
+            path.display()
+        )
+    })?;
 
     let conversation_id = root
         .get("sessionId")
@@ -74,7 +78,7 @@ fn import_gemini_json(path: &Path, content: &str) -> Result<ImportedTranscript> 
                     let role = match role {
                         "user" => Some(MessageRole::User),
                         "assistant" | "gemini" => Some(MessageRole::Assistant),
-                        "system" => Some(MessageRole::System),
+                        "system" => None,
                         _ => None,
                     };
                     let Some(role) = role else {
@@ -131,7 +135,7 @@ fn import_gemini_jsonl(path: &Path, content: &str) -> Result<ImportedTranscript>
         let role = match kind {
             "user" => MessageRole::User,
             "gemini" | "assistant" => MessageRole::Assistant,
-            "system" | "info" => MessageRole::System,
+            "system" | "info" => continue,
             _ => continue,
         };
 
@@ -176,7 +180,8 @@ fn extract_text(value: &Value) -> Option<String> {
         }
     }
 
-    value.get("text")
+    value
+        .get("text")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())

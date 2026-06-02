@@ -1,0 +1,12 @@
+{"timestamp":"2026-05-20T13:00:00Z","type":"session_meta","payload":{"id":"codex-noisy-1","cwd":"/tmp","originator":"codex-tui","cli_version":"0.132.0","model_provider":"openai"}}
+{"timestamp":"2026-05-20T13:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-05-20T13:00:02Z","type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/tmp"}}
+{"timestamp":"2026-05-20T13:00:03Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are a coding agent."}]}}
+{"timestamp":"2026-05-20T13:00:04Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Build the feature."}]}}
+{"timestamp":"2026-05-20T13:00:05Z","type":"response_item","payload":{"type":"reasoning","content":null,"encrypted_content":"gAAAA..."}}
+{"timestamp":"2026-05-20T13:00:06Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I will start building."}]}}
+{"timestamp":"2026-05-20T13:00:07Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat README.md\",\"yield_time_ms\":1000}","call_id":"call_1"}}
+{"timestamp":"2026-05-20T13:00:08Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"# README\nLong file contents..."}}
+{"timestamp":"2026-05-20T13:00:09Z","type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"rust serde json parsing"}}}
+{"timestamp":"2026-05-20T13:00:10Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch...","call_id":"call_2"}}
+{"timestamp":"2026-05-20T13:00:11Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_2","output":"patch applied"}}

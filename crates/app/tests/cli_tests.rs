@@ -1,6 +1,7 @@
 use chrono::Utc;
-use cli_memory_core::{derive_resume_hash, ProviderKind};
+use cli_memory_core::{ProviderKind, derive_resume_hash};
 use cli_memory_engine::{Checkpoint, Storage};
+use std::time::Duration;
 
 #[test]
 fn binary_reports_help() {
@@ -848,6 +849,59 @@ fn doctor_prints_marker() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"db_ready\""));
     assert!(stdout.contains("\"detected_providers\""));
+}
+
+#[test]
+fn serve_auto_refreshes_imports_on_startup() {
+    let home = tempfile::tempdir().expect("temporary directory should be created");
+    let data_dir = tempfile::tempdir().expect("temporary data directory should be created");
+    let model_dir = tempfile::tempdir().expect("temporary model directory should be created");
+    let copilot_session = home
+        .path()
+        .join(".copilot/session-state/serve-copilot/events.jsonl");
+
+    std::fs::create_dir_all(home.path().join(".copilot/session-state/serve-copilot"))
+        .expect("Copilot session directory should be created");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/copilot/minimal-session.jsonl"
+        ),
+        &copilot_session,
+    )
+    .expect("Copilot fixture should be copied");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cmb"))
+        .arg("serve")
+        .env("CLI_MEMORY_HOME", home.path())
+        .env("CLI_MEMORY_DATA_DIR", data_dir.path())
+        .env("CLI_MEMORY_MODEL_PATH", model_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("serve should start");
+
+    let db_path = data_dir.path().join("db.sqlite3");
+    let mut imported = false;
+    for _ in 0..50 {
+        if let Ok(storage) = Storage::open(&db_path) {
+            let conversations = storage
+                .count_conversations()
+                .expect("conversations should count");
+            let messages = storage.count_messages().expect("messages should count");
+            if conversations == 1 && messages == 2 {
+                imported = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(imported, "serve startup should auto-refresh imports");
 }
 
 #[test]

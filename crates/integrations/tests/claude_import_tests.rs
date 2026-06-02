@@ -12,18 +12,21 @@ fn claude_importer_extracts_text_and_tool_messages() {
     let transcript = import_claude(path).expect("Claude fixture should import");
 
     assert_eq!(transcript.provider.as_slug(), "claude");
-    assert_eq!(transcript.conversation_id, "e9639077-a365-4bb2-86f4-4f77ba578ef0");
+    assert_eq!(
+        transcript.conversation_id,
+        "e9639077-a365-4bb2-86f4-4f77ba578ef0"
+    );
     assert_eq!(transcript.messages.len(), 3);
     assert_eq!(transcript.messages[0].role, MessageRole::User);
     assert_eq!(transcript.messages[0].content, "Find the cause.");
     assert_eq!(transcript.messages[1].role, MessageRole::Tool);
-    assert_eq!(transcript.messages[1].content, "Bash: {\"command\":\"docker ps -a\"}");
+    assert_eq!(transcript.messages[1].content, "Bash: docker ps -a");
     assert_eq!(transcript.messages[2].role, MessageRole::Assistant);
     assert_eq!(transcript.messages[2].content, "All clean.");
 }
 
 #[test]
-fn claude_importer_falls_back_to_file_stem_and_reads_tool_result_strings() {
+fn claude_importer_falls_back_to_file_stem_and_skips_tool_result_strings() {
     let dir = tempfile::tempdir().expect("temporary directory should be created");
     let path = dir.path().join("claude-fallback.jsonl");
     fs::write(
@@ -35,9 +38,7 @@ fn claude_importer_falls_back_to_file_stem_and_reads_tool_result_strings() {
     let transcript = import_claude(&path).expect("Claude temp fixture should import");
 
     assert_eq!(transcript.conversation_id, "claude-fallback");
-    assert_eq!(transcript.messages.len(), 1);
-    assert_eq!(transcript.messages[0].role, MessageRole::Tool);
-    assert_eq!(transcript.messages[0].content, "Tool finished.");
+    assert!(transcript.messages.is_empty());
 }
 
 #[test]
@@ -58,4 +59,26 @@ fn claude_importer_skips_progress_and_snapshot_rows() {
         transcript.messages[1].content,
         "I will inspect the transcript format."
     );
+}
+
+#[test]
+fn claude_importer_filters_noise_and_extracts_tool_summaries() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/claude/noisy-session.jsonl"
+    );
+
+    let transcript = import_claude(path).expect("Claude noisy fixture should import");
+
+    assert_eq!(transcript.conversation_id, "noisy-claude-1");
+    // Should have: user text, assistant text, tool_use summary.
+    // Should NOT have: progress, snapshot, system, queue, last-prompt, thinking-only assistant
+    // Should NOT keep raw tool_result file contents.
+    assert_eq!(transcript.messages.len(), 3);
+    assert_eq!(transcript.messages[0].role, MessageRole::User);
+    assert_eq!(transcript.messages[0].content, "Show me the plan.");
+    assert_eq!(transcript.messages[1].role, MessageRole::Assistant);
+    assert_eq!(transcript.messages[1].content, "Here is the plan.");
+    assert_eq!(transcript.messages[2].role, MessageRole::Tool);
+    assert_eq!(transcript.messages[2].content, "Bash: ls -la");
 }

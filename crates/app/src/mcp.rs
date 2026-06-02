@@ -5,14 +5,10 @@ use chrono::Utc;
 use cli_memory_core::{ProviderKind, models::MessageRole};
 use cli_memory_engine::{Embedder, RetrievalService, Storage};
 use rmcp::{
-    ErrorData,
-    ServerHandler,
-    ServiceExt,
+    ErrorData, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
     schemars::{self, JsonSchema},
-    tool,
-    tool_handler,
-    tool_router,
+    tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::Deserialize;
@@ -39,9 +35,7 @@ pub fn get_context_bundle(
     query: &str,
     char_budget: usize,
 ) -> Result<Value> {
-    let storage = Storage::open(db_path)?;
-    let service = RetrievalService::from_storage(&storage)?;
-    context_bundle_with_service(&service, query, char_budget)
+    context_bundle_from_storage_search(db_path, query, char_budget)
 }
 
 pub fn context_bundle_with_service(
@@ -74,6 +68,52 @@ pub fn context_bundle_with_hashing_service(
     }))
 }
 
+fn context_bundle_from_storage_search(
+    db_path: impl AsRef<Path>,
+    query: &str,
+    char_budget: usize,
+) -> Result<Value> {
+    let storage = Storage::open(db_path)?;
+    if let Some(bundle) = storage.resume_bundle(query)? {
+        return Ok(json!({
+            "status": "ok",
+            "query": query,
+            "char_budget": char_budget,
+            "bundle": truncate_bundle_hits_to_budget(vec![bundle], char_budget),
+        }));
+    }
+
+    let bundles = storage.search_conversation_bundles(
+        query,
+        context_bundle_storage_search_limit(char_budget),
+    )?;
+    let bundle = truncate_bundle_hits_to_budget(bundles, char_budget);
+    Ok(json!({
+        "status": "ok",
+        "query": query,
+        "char_budget": char_budget,
+        "bundle": bundle,
+    }))
+}
+
+fn context_bundle_storage_search_limit(char_budget: usize) -> usize {
+    ((char_budget / 300).max(1) * 3).clamp(4, 12)
+}
+
+fn truncate_bundle_hits_to_budget(hits: Vec<String>, char_budget: usize) -> String {
+    let mut out = String::new();
+    for hit in hits {
+        let separator = if out.is_empty() { "" } else { "\n\n" };
+        if out.len() + separator.len() + hit.len() > char_budget {
+            break;
+        }
+
+        out.push_str(separator);
+        out.push_str(&hit);
+    }
+    out
+}
+
 pub fn discover_providers() -> Result<Value> {
     let home = configured_home()?;
     let detected = cli_memory_integrations::detect_providers(&home)?;
@@ -100,6 +140,12 @@ pub fn refresh_imports() -> Result<Value> {
     }))
 }
 
+fn auto_refresh_on_startup() -> Result<()> {
+    eprintln!("cmb: refreshing local conversation sources on MCP startup...");
+    run_refresh()?;
+    Ok(())
+}
+
 pub fn resume_conversation(db_path: impl AsRef<Path>, hash_id: &str) -> Result<Value> {
     let storage = Storage::open(db_path)?;
     let bundle = storage.resume_bundle(hash_id)?;
@@ -110,11 +156,7 @@ pub fn resume_conversation(db_path: impl AsRef<Path>, hash_id: &str) -> Result<V
     }))
 }
 
-pub fn search_conversations(
-    db_path: impl AsRef<Path>,
-    query: &str,
-    limit: usize,
-) -> Result<Value> {
+pub fn search_conversations(db_path: impl AsRef<Path>, query: &str, limit: usize) -> Result<Value> {
     let storage = Storage::open(db_path)?;
     let service = RetrievalService::from_storage(&storage)?;
     let results = service.search_lines(query, limit)?;
@@ -268,243 +310,263 @@ pub fn memory_stats(db_path: impl AsRef<Path>) -> Result<Value> {
 struct CliMemoryMcpServer {
     db_path: PathBuf,
     retrieval: std::sync::Arc<std::sync::RwLock<Option<cli_memory_engine::RetrievalService>>>,
-    quit_token: std::sync::Arc<CancellationToken>,
 }
 
 impl CliMemoryMcpServer {
-    fn new(quit_token: std::sync::Arc<CancellationToken>) -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Self {
             db_path: configured_db_path()?,
             retrieval: std::sync::Arc::new(std::sync::RwLock::new(None)),
-            quit_token,
         })
     }
 
-    fn refresh_runtime_state(&self) -> std::result::Result<(), ErrorData> {
-        run_refresh().map_err(internal_error)?;
+    fn invalidate_retrieval_cache(&self) {
         if let Ok(mut locked) = self.retrieval.write() {
             *locked = None;
         }
-        Ok(())
-    }
-
-    /// Cancel the server quit token so the event loop exits after the response
-    /// is flushed.  Each tool handler calls this on its return path.
-    fn tool_done(
-        &self,
-        result: std::result::Result<String, ErrorData>,
-    ) -> std::result::Result<String, ErrorData> {
-        self.quit_token.cancel();
-        result
     }
 }
 
 #[tool_router]
 impl CliMemoryMcpServer {
-    #[tool(name = "doctor", description = "Return cli-memory server and storage health.")]
+    #[tool(
+        name = "doctor",
+        description = "Return cli-memory server and storage health."
+    )]
     fn health_check(&self) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(health_check(&doctor::inspect().map_err(internal_error)?)))
+        render_json(health_check(&doctor::inspect().map_err(internal_error)?))
     }
 
-    #[tool(name = "discover-providers", description = "Detect supported local transcript providers on this machine.")]
+    #[tool(
+        name = "discover-providers",
+        description = "Detect supported local transcript providers on this machine."
+    )]
     fn discover_providers(&self) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(discover_providers().map_err(internal_error)?))
+        render_json(discover_providers().map_err(internal_error)?)
     }
 
-    #[tool(name = "refresh", description = "Incrementally import newly changed conversation sources.")]
+    #[tool(
+        name = "refresh",
+        description = "Incrementally import newly changed conversation sources."
+    )]
     fn refresh_imports(&self) -> std::result::Result<String, ErrorData> {
-        self.tool_done(render_json(refresh_imports().map_err(internal_error)?))
+        let value = refresh_imports().map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "resume", description = "Resume a stored conversation transcript by stable hash id.")]
+    #[tool(
+        name = "resume",
+        description = "Resume a stored conversation transcript by stable hash id."
+    )]
     fn resume_conversation(
         &self,
         Parameters(ResumeConversationArgs { hash_id }): Parameters<ResumeConversationArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(resume_conversation(&self.db_path, &hash_id).map_err(internal_error)?))
+        render_json(resume_conversation(&self.db_path, &hash_id).map_err(internal_error)?)
     }
 
-    #[tool(name = "conv-search", description = "Search imported conversation content.")]
+    #[tool(
+        name = "conv-search",
+        description = "Search imported conversation content."
+    )]
     fn search_conversations(
         &self,
         Parameters(SearchConversationsArgs { query, limit }): Parameters<SearchConversationsArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
         let target_limit = limit.unwrap_or(10);
         let fetch_limit = std::cmp::max(target_limit * 3, 12);
-        
+
         let storage = Storage::open(&self.db_path).map_err(internal_error)?;
-        let keyword_hits = storage.search_conversations(&query, fetch_limit).unwrap_or_default();
-        
+        let keyword_hits = storage
+            .search_conversations(&query, fetch_limit)
+            .unwrap_or_default();
+
         let mut semantic_hits = Vec::new();
         if let Ok(locked) = self.retrieval.read() {
             if let Some(service) = locked.as_ref() {
-                semantic_hits = service.search_lines(&query, fetch_limit).unwrap_or_default();
+                semantic_hits = service
+                    .search_lines(&query, fetch_limit)
+                    .unwrap_or_default();
             }
         }
-        
-        let mut merged: std::collections::HashMap<String, (f32, f32)> = std::collections::HashMap::new();
-        
+
+        let mut merged: std::collections::HashMap<String, (f32, f32)> =
+            std::collections::HashMap::new();
+
         for (rank, hit) in keyword_hits.into_iter().enumerate() {
             let score = 1.0 / (rank as f32 + 1.0);
             merged.entry(hit).or_insert((0.0, 0.0)).0 = score;
         }
-        
+
         for (rank, hit) in semantic_hits.into_iter().enumerate() {
             let score = 1.0 / (rank as f32 + 1.0);
             merged.entry(hit).or_insert((0.0, 0.0)).1 = score;
         }
-        
-        let mut ranked: Vec<(String, f32)> = merged.into_iter().map(|(hit, (k_score, s_score))| {
-            (hit, k_score + s_score)
-        }).collect();
-        
+
+        let mut ranked: Vec<(String, f32)> = merged
+            .into_iter()
+            .map(|(hit, (k_score, s_score))| (hit, k_score + s_score))
+            .collect();
+
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        
-        let results: Vec<String> = ranked.into_iter().take(target_limit).map(|(hit, _)| hit).collect();
-        
-        self.tool_done(render_json(json!({
+
+        let results: Vec<String> = ranked
+            .into_iter()
+            .take(target_limit)
+            .map(|(hit, _)| hit)
+            .collect();
+
+        render_json(json!({
             "status": "ok",
             "query": query,
             "results": results,
-        })))
+        }))
     }
 
-    #[tool(name = "context-bundle", description = "Build a retrieval bundle for a query.")]
+    #[tool(
+        name = "context-bundle",
+        description = "Build a retrieval bundle for a query."
+    )]
     fn get_context_bundle(
         &self,
         Parameters(GetContextBundleArgs { query, char_budget }): Parameters<GetContextBundleArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        let mut locked = self.retrieval.write().unwrap();
-        if locked.is_none() {
-            let storage = Storage::open(&self.db_path).map_err(internal_error)?;
-            *locked = Some(RetrievalService::from_storage(&storage).map_err(internal_error)?);
-        }
-        let service = locked.as_ref().unwrap();
-        
-        self.tool_done(render_json(
-            context_bundle_with_service(&service, &query, char_budget.unwrap_or(1200))
+        render_json(
+            context_bundle_from_storage_search(&self.db_path, &query, char_budget.unwrap_or(1200))
                 .map_err(internal_error)?,
-        ))
+        )
     }
 
-    #[tool(name = "recent-history", description = "Return recent stored messages.")]
+    #[tool(
+        name = "recent-history",
+        description = "Return recent stored messages."
+    )]
     fn get_recent_history(
         &self,
         Parameters(GetRecentHistoryArgs { limit }): Parameters<GetRecentHistoryArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(get_recent_history(&self.db_path, limit.unwrap_or(20)).map_err(internal_error)?))
+        render_json(get_recent_history(&self.db_path, limit.unwrap_or(20)).map_err(internal_error)?)
     }
 
-    #[tool(name = "search-history", description = "Run storage-backed conversation search.")]
+    #[tool(
+        name = "search-history",
+        description = "Run storage-backed conversation search."
+    )]
     fn search_history(
         &self,
         Parameters(SearchHistoryArgs { query, limit }): Parameters<SearchHistoryArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(search_history(&self.db_path, &query, limit.unwrap_or(10)).map_err(internal_error)?))
+        render_json(search_history(&self.db_path, &query, limit.unwrap_or(10)).map_err(internal_error)?)
     }
 
-    #[tool(name = "save-message", description = "Save a single provider-scoped message into memory.")]
+    #[tool(
+        name = "save-message",
+        description = "Save a single provider-scoped message into memory."
+    )]
     fn save_message(
         &self,
         Parameters(args): Parameters<SaveMessageArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(
-            save_message(
-                &self.db_path,
-                parse_provider(&args.provider).map_err(invalid_params)?,
-                &args.conversation_id,
-                &args.message_id,
-                parse_role(&args.role).map_err(invalid_params)?,
-                &args.content,
-            )
-            .map_err(internal_error)?,
-        ))
+        let value = save_message(
+            &self.db_path,
+            parse_provider(&args.provider).map_err(invalid_params)?,
+            &args.conversation_id,
+            &args.message_id,
+            parse_role(&args.role).map_err(invalid_params)?,
+            &args.content,
+        )
+        .map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "save-conversation-turn", description = "Save a user/assistant turn pair.")]
+    #[tool(
+        name = "save-conversation-turn",
+        description = "Save a user/assistant turn pair."
+    )]
     fn save_conversation_turn(
         &self,
         Parameters(args): Parameters<SaveConversationTurnArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(
-            save_conversation_turn(
-                &self.db_path,
-                parse_provider(&args.provider).map_err(invalid_params)?,
-                &args.conversation_id,
-                &args.user_message,
-                &args.assistant_message,
-            )
-            .map_err(internal_error)?,
-        ))
+        let value = save_conversation_turn(
+            &self.db_path,
+            parse_provider(&args.provider).map_err(invalid_params)?,
+            &args.conversation_id,
+            &args.user_message,
+            &args.assistant_message,
+        )
+        .map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "forget", description = "Soft-ban a conversation from future retrieval.")]
+    #[tool(
+        name = "forget",
+        description = "Soft-ban a conversation from future retrieval."
+    )]
     fn forget_conversation(
         &self,
         Parameters(ProviderHashArgs { provider, hash_id }): Parameters<ProviderHashArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(
-            forget_conversation(
-                &self.db_path,
-                parse_provider(&provider).map_err(invalid_params)?,
-                &hash_id,
-            )
-            .map_err(internal_error)?,
-        ))
+        let value = forget_conversation(
+            &self.db_path,
+            parse_provider(&provider).map_err(invalid_params)?,
+            &hash_id,
+        )
+        .map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "delete-history", description = "Delete a provider-scoped conversation from local storage.")]
+    #[tool(
+        name = "delete-history",
+        description = "Delete a provider-scoped conversation from local storage."
+    )]
     fn delete_history(
         &self,
         Parameters(ProviderHashArgs { provider, hash_id }): Parameters<ProviderHashArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(
-            delete_history(
-                &self.db_path,
-                parse_provider(&provider).map_err(invalid_params)?,
-                &hash_id,
-            )
-            .map_err(internal_error)?,
-        ))
+        let value = delete_history(
+            &self.db_path,
+            parse_provider(&provider).map_err(invalid_params)?,
+            &hash_id,
+        )
+        .map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "clear-session", description = "Clear a provider-scoped session transcript while keeping indexes coherent.")]
+    #[tool(
+        name = "clear-session",
+        description = "Clear a provider-scoped session transcript while keeping indexes coherent."
+    )]
     fn clear_session(
         &self,
         Parameters(ProviderHashArgs { provider, hash_id }): Parameters<ProviderHashArgs>,
     ) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(
-            clear_session(
-                &self.db_path,
-                parse_provider(&provider).map_err(invalid_params)?,
-                &hash_id,
-            )
-            .map_err(internal_error)?,
-        ))
+        let value = clear_session(
+            &self.db_path,
+            parse_provider(&provider).map_err(invalid_params)?,
+            &hash_id,
+        )
+        .map_err(internal_error)?;
+        self.invalidate_retrieval_cache();
+        render_json(value)
     }
 
-    #[tool(name = "stats", description = "Return memory database counts and embedding totals.")]
+    #[tool(
+        name = "stats",
+        description = "Return memory database counts and embedding totals."
+    )]
     fn memory_stats(&self) -> std::result::Result<String, ErrorData> {
-        self.refresh_runtime_state()?;
-        self.tool_done(render_json(memory_stats(&self.db_path).map_err(internal_error)?))
+        render_json(memory_stats(&self.db_path).map_err(internal_error)?)
     }
 }
 
 #[tool_handler(
     name = "cli-memory",
-    version = "0.2.1",
+    version = "0.2.4",
     instructions = "Local cross-CLI memory retrieval server."
 )]
 impl ServerHandler for CliMemoryMcpServer {}
@@ -552,6 +614,7 @@ fn kill_orphaned_instances() {
 
 pub fn serve_stdio() -> Result<()> {
     kill_orphaned_instances();
+    auto_refresh_on_startup()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -561,8 +624,8 @@ pub fn serve_stdio() -> Result<()> {
 
     runtime.block_on(async {
         let quit = CancellationToken::new();
-        let server = CliMemoryMcpServer::new(std::sync::Arc::new(quit.clone()))?;
-        
+        let server = CliMemoryMcpServer::new()?;
+
         let retrieval_cache = server.retrieval.clone();
         let db_path = server.db_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -667,5 +730,271 @@ fn role_slug(role: MessageRole) -> &'static str {
         MessageRole::User => "user",
         MessageRole::Assistant => "assistant",
         MessageRole::Tool => "tool",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::{
+        model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
+        transport::{IntoTransport, Transport},
+    };
+    use std::{
+        sync::{Arc, Mutex, OnceLock},
+        time::Duration,
+    };
+    use tokio::io::duplex;
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn msg(raw: &str) -> ClientJsonRpcMessage {
+        serde_json::from_str(raw).expect("invalid test message JSON")
+    }
+
+    fn init_request() -> ClientJsonRpcMessage {
+        msg(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "0.0.1" }
+                }
+            }"#,
+        )
+    }
+
+    fn initialized_notification() -> ClientJsonRpcMessage {
+        msg(r#"{ "jsonrpc": "2.0", "method": "notifications/initialized" }"#)
+    }
+
+    fn conv_search_request(id: u64) -> ClientJsonRpcMessage {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "conv-search",
+                "arguments": {
+                    "query": "run the app",
+                    "limit": 1
+                }
+            }
+        }))
+        .expect("conv-search request should serialize")
+    }
+
+    fn context_bundle_request(id: u64) -> ClientJsonRpcMessage {
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "context-bundle",
+                "arguments": {
+                    "query": "run the app",
+                    "char_budget": 400
+                }
+            }
+        }))
+        .expect("context-bundle request should serialize")
+    }
+
+    struct TestEnvGuard {
+        home: Option<std::ffi::OsString>,
+        data_dir: Option<std::ffi::OsString>,
+        model_path: Option<std::ffi::OsString>,
+    }
+
+    impl TestEnvGuard {
+        fn set(home: &Path, data_dir: &Path, model_path: &Path) -> Self {
+            let guard = Self {
+                home: std::env::var_os("CLI_MEMORY_HOME"),
+                data_dir: std::env::var_os("CLI_MEMORY_DATA_DIR"),
+                model_path: std::env::var_os("CLI_MEMORY_MODEL_PATH"),
+            };
+            unsafe {
+                std::env::set_var("CLI_MEMORY_HOME", home);
+                std::env::set_var("CLI_MEMORY_DATA_DIR", data_dir);
+                std::env::set_var("CLI_MEMORY_MODEL_PATH", model_path);
+            }
+            guard
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.home {
+                    Some(value) => std::env::set_var("CLI_MEMORY_HOME", value),
+                    None => std::env::remove_var("CLI_MEMORY_HOME"),
+                }
+                match &self.data_dir {
+                    Some(value) => std::env::set_var("CLI_MEMORY_DATA_DIR", value),
+                    None => std::env::remove_var("CLI_MEMORY_DATA_DIR"),
+                }
+                match &self.model_path {
+                    Some(value) => std::env::set_var("CLI_MEMORY_MODEL_PATH", value),
+                    None => std::env::remove_var("CLI_MEMORY_MODEL_PATH"),
+                }
+            }
+        }
+    }
+
+    async fn next_response(
+        client: &mut impl Transport<rmcp::RoleClient>,
+    ) -> ServerJsonRpcMessage {
+        loop {
+            let message = client.receive().await.expect("server response should arrive");
+            if matches!(message, ServerJsonRpcMessage::Response(_)) {
+                return message;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn conv_search_stays_available_across_multiple_tool_calls() {
+        let _guard = env_lock().lock().expect("env lock should acquire");
+        let home = tempfile::tempdir().expect("temporary directory should be created");
+        let data_dir = tempfile::tempdir().expect("temporary data directory should be created");
+        let model_dir = tempfile::tempdir().expect("temporary model directory should be created");
+        let _env = TestEnvGuard::set(home.path(), data_dir.path(), model_dir.path());
+
+        let copilot_session = home
+            .path()
+            .join(".copilot/session-state/mcp-copilot/events.jsonl");
+        std::fs::create_dir_all(
+            home.path().join(".copilot/session-state/mcp-copilot"),
+        )
+        .expect("Copilot session directory should be created");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/copilot/minimal-session.jsonl"
+            ),
+            &copilot_session,
+        )
+        .expect("Copilot fixture should be copied");
+
+        auto_refresh_on_startup().expect("startup refresh should import the fixture");
+
+        let (server_transport, client_transport) = duplex(16 * 1024);
+        let quit = Arc::new(CancellationToken::new());
+        let quit_for_server = quit.clone();
+        let server = CliMemoryMcpServer::new().expect("server should build");
+        let server_task = tokio::spawn(async move {
+            let service = server
+                .serve_with_ct(server_transport, quit_for_server.as_ref().clone())
+                .await
+                .expect("server should start");
+            service.waiting().await.expect("server should keep serving");
+        });
+
+        let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+        client
+            .send(init_request())
+            .await
+            .expect("initialize request should send");
+        let _ = next_response(&mut client).await;
+        client
+            .send(initialized_notification())
+            .await
+            .expect("initialized notification should send");
+
+        client
+            .send(conv_search_request(2))
+            .await
+            .expect("first conv-search request should send");
+        let first = tokio::time::timeout(Duration::from_secs(5), next_response(&mut client))
+            .await
+            .expect("first conv-search response should not time out");
+        let first_text = format!("{first:?}");
+        assert!(first_text.contains("How do I run the app?"));
+
+        client
+            .send(conv_search_request(3))
+            .await
+            .expect("second conv-search request should send");
+        let second = tokio::time::timeout(Duration::from_secs(5), next_response(&mut client))
+            .await
+            .expect("second conv-search response should not time out");
+        let second_text = format!("{second:?}");
+        assert!(second_text.contains("How do I run the app?"));
+
+        quit.cancel();
+        drop(client);
+        server_task
+            .await
+            .expect("server task should join after cancellation");
+    }
+
+    #[tokio::test]
+    async fn context_bundle_returns_results_on_initialized_connection() {
+        let _guard = env_lock().lock().expect("env lock should acquire");
+        let home = tempfile::tempdir().expect("temporary directory should be created");
+        let data_dir = tempfile::tempdir().expect("temporary data directory should be created");
+        let model_dir = tempfile::tempdir().expect("temporary model directory should be created");
+        let _env = TestEnvGuard::set(home.path(), data_dir.path(), model_dir.path());
+
+        let copilot_session = home
+            .path()
+            .join(".copilot/session-state/mcp-copilot/events.jsonl");
+        std::fs::create_dir_all(home.path().join(".copilot/session-state/mcp-copilot"))
+            .expect("Copilot session directory should be created");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/copilot/minimal-session.jsonl"
+            ),
+            &copilot_session,
+        )
+        .expect("Copilot fixture should be copied");
+
+        auto_refresh_on_startup().expect("startup refresh should import the fixture");
+
+        let (server_transport, client_transport) = duplex(16 * 1024);
+        let quit = Arc::new(CancellationToken::new());
+        let quit_for_server = quit.clone();
+        let server = CliMemoryMcpServer::new().expect("server should build");
+        let server_task = tokio::spawn(async move {
+            let service = server
+                .serve_with_ct(server_transport, quit_for_server.as_ref().clone())
+                .await
+                .expect("server should start");
+            service.waiting().await.expect("server should keep serving");
+        });
+
+        let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+        client
+            .send(init_request())
+            .await
+            .expect("initialize request should send");
+        let _ = next_response(&mut client).await;
+        client
+            .send(initialized_notification())
+            .await
+            .expect("initialized notification should send");
+
+        client
+            .send(context_bundle_request(2))
+            .await
+            .expect("context-bundle request should send");
+        let response = tokio::time::timeout(Duration::from_secs(5), next_response(&mut client))
+            .await
+            .expect("context-bundle response should not time out");
+        let response_text = format!("{response:?}");
+        assert!(response_text.contains("How do I run the app?"));
+
+        quit.cancel();
+        drop(client);
+        server_task
+            .await
+            .expect("server task should join after cancellation");
     }
 }

@@ -121,3 +121,56 @@ fn storage_backed_retrieval_service_searches_imported_messages() {
     assert!(results[0].contains("[codex:conv-1]"));
     assert!(results.iter().any(|line| line.contains("install")));
 }
+
+#[test]
+fn storage_backed_retrieval_service_ignores_stale_incompatible_embeddings() {
+    let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+    let database_path = tempdir.path().join("engine.sqlite3");
+    let storage = Storage::open(&database_path).expect("storage should open");
+    storage.initialize().expect("schema should initialize");
+
+    storage
+        .save_transcript(&ConversationTranscript {
+            locator: ConversationLocator {
+                provider: ProviderKind::Codex,
+                conversation_id: "conv-stale".to_owned(),
+            },
+            messages: vec![
+                TranscriptMessage {
+                    message_id: "m1".to_owned(),
+                    role: MessageRole::User,
+                    content: "How do I rebuild stale embeddings?".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m2".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Re-embed the stored messages with the active model.".to_owned(),
+                },
+            ],
+        })
+        .expect("transcript should save");
+    storage
+        .save_message_embedding(
+            ProviderKind::Codex,
+            "conv-stale",
+            "m1",
+            &vec![0.25; 256],
+        )
+        .expect("stale embedding should save");
+
+    let service = cli_memory_engine::RetrievalService::from_storage_with_embedder(
+        &storage,
+        cli_memory_engine::Embedder::hashing(128),
+    )
+    .expect("service should fall back to re-embedding messages");
+    let results = service
+        .search_lines("stale embeddings", 10)
+        .expect("search should succeed");
+
+    assert!(!results.is_empty());
+    assert!(
+        results
+            .iter()
+            .any(|line| line.contains("rebuild stale embeddings"))
+    );
+}

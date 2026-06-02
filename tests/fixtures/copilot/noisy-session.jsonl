@@ -1,0 +1,16 @@
+{"type":"session.start","data":{"sessionId":"copilot-noisy-1"},"id":"e1","timestamp":"2026-05-05T14:34:48Z"}
+{"type":"session.warning","data":{"warningType":"mcp","message":"Failed to connect"},"id":"e2","timestamp":"2026-05-05T14:34:49Z"}
+{"type":"session.info","data":{"infoType":"folder_trust"},"id":"e3","timestamp":"2026-05-05T14:34:50Z"}
+{"type":"permission.requested","data":{"tool":"bash"},"id":"e4","timestamp":"2026-05-05T14:34:51Z"}
+{"type":"permission.completed","data":{"tool":"bash","granted":true},"id":"e5","timestamp":"2026-05-05T14:34:52Z"}
+{"type":"hook.start","data":{"hookName":"pre-tool"},"id":"e6","timestamp":"2026-05-05T14:34:53Z"}
+{"type":"hook.end","data":{"hookName":"pre-tool"},"id":"e7","timestamp":"2026-05-05T14:34:54Z"}
+{"type":"user.message","data":{"content":"How do I build this?"},"id":"e8","timestamp":"2026-05-05T14:35:00Z"}
+{"type":"assistant.turn_start","data":{"turnId":"0"},"id":"e9","timestamp":"2026-05-05T14:35:01Z"}
+{"type":"system.message","data":{"content":"You are a helpful assistant."},"id":"e10","timestamp":"2026-05-05T14:35:02Z"}
+{"type":"assistant.message","data":{"content":"Let me check the build system.","toolRequests":[{"toolCallId":"call_1","name":"bash","arguments":{"command":"cargo build"},"type":"function"},{"toolCallId":"call_2","name":"report_intent","arguments":{"intent":"Building"},"type":"function"}]},"id":"e11","timestamp":"2026-05-05T14:35:10Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call_1","toolName":"bash"},"id":"e12","timestamp":"2026-05-05T14:35:11Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_1","success":true,"result":{"content":"Build succeeded"}},"id":"e13","timestamp":"2026-05-05T14:35:20Z"}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"e14","timestamp":"2026-05-05T14:35:21Z"}
+{"type":"skill.invoked","data":{"skillName":"code-review"},"id":"e15","timestamp":"2026-05-05T14:35:22Z"}
+{"type":"session.shutdown","data":{},"id":"e16","timestamp":"2026-05-05T14:35:30Z"}

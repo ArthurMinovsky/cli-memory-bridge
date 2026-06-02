@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
-    env,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -144,7 +143,12 @@ fn run_sync() -> Result<BootstrapSummary> {
         let embedder = Embedder::global();
         let texts = pending_imports
             .iter()
-            .flat_map(|item| item.conversation.messages.iter().map(|message| message.content.clone()))
+            .flat_map(|item| {
+                item.conversation
+                    .messages
+                    .iter()
+                    .map(|message| message.content.clone())
+            })
             .collect::<Vec<_>>();
         let embeddings = embedder.embed_documents(&texts)?;
         let mut offset = 0usize;
@@ -214,15 +218,16 @@ fn collect_importable_paths(
             .is_some_and(|name| name.contains('-'))
             && (dir.join("task.md").exists()
                 || dir.join("implementation_plan.md").exists()
-                || dir.join("walkthrough.md").exists());
+                || dir.join("walkthrough.md").exists()
+                || dir.join(".system_generated/logs/transcript.jsonl").exists());
         if looks_like_brain_dir {
             out.push(dir.to_path_buf());
             return Ok(());
         }
     }
 
-    for entry in fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
@@ -237,13 +242,20 @@ fn collect_importable_paths(
 }
 
 fn matches_provider_file(provider: ProviderKind, path: &Path) -> bool {
-    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
 
     match provider {
-        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Copilot | ProviderKind::Hermes => {
-            extension == "jsonl"
-        }
+        ProviderKind::Claude
+        | ProviderKind::Codex
+        | ProviderKind::Copilot
+        | ProviderKind::Hermes => extension == "jsonl",
         ProviderKind::Gemini => {
             file_name.starts_with("session-") && matches!(extension, "json" | "jsonl")
         }
@@ -255,7 +267,10 @@ fn matches_provider_file(provider: ProviderKind, path: &Path) -> bool {
     }
 }
 
-fn import_for_provider(provider: ProviderKind, path: &Path) -> Result<cli_memory_integrations::ImportedTranscript> {
+fn import_for_provider(
+    provider: ProviderKind,
+    path: &Path,
+) -> Result<cli_memory_integrations::ImportedTranscript> {
     match provider {
         ProviderKind::Claude => import_claude(path),
         ProviderKind::Codex => import_codex(path),
@@ -317,8 +332,8 @@ fn fingerprint_for_dir(path: &Path) -> Result<String> {
 }
 
 fn collect_dir_fingerprint_entries(dir: &Path, out: &mut Vec<String>) -> Result<()> {
-    for entry in fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();

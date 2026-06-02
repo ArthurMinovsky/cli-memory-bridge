@@ -1,7 +1,7 @@
 pub mod antigravity_cli;
 pub mod claude;
-pub mod copilot;
 pub mod codex;
+pub mod copilot;
 pub mod gemini;
 pub mod hermes;
 pub mod opencode;
@@ -14,8 +14,8 @@ use cli_memory_core::{
 
 pub use antigravity_cli::import_antigravity_cli;
 pub use claude::import_claude;
-pub use copilot::import_copilot;
 pub use codex::import_codex;
+pub use copilot::import_copilot;
 pub use gemini::import_gemini;
 pub use hermes::import_hermes;
 pub use opencode::import_opencode;

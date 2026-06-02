@@ -146,7 +146,12 @@ fn initialize_is_idempotent_and_sets_schema_version() {
         .initialize()
         .expect("schema should initialize successfully on rerun");
 
-    assert_eq!(storage.schema_version().expect("schema version should load"), 1);
+    assert_eq!(
+        storage
+            .schema_version()
+            .expect("schema version should load"),
+        1
+    );
 }
 
 #[test]
@@ -241,4 +246,183 @@ fn resume_bundle_preserves_numeric_message_order() {
     let line_2 = bundle.find("line 2").expect("line 2 should exist");
     let line_10 = bundle.find("line 10").expect("line 10 should exist");
     assert!(line_2 < line_10);
+}
+
+#[test]
+fn resume_bundle_extracts_opening_latest_and_signal_messages() {
+    let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+    let database_path = tempdir.path().join("engine.sqlite3");
+
+    let storage = Storage::open(&database_path).expect("storage should open");
+    storage
+        .initialize()
+        .expect("schema should initialize successfully");
+
+    storage
+        .save_transcript(&ConversationTranscript {
+            locator: ConversationLocator {
+                provider: ProviderKind::Codex,
+                conversation_id: "conv-extract".to_owned(),
+            },
+            messages: vec![
+                TranscriptMessage {
+                    message_id: "msg-1".to_owned(),
+                    role: MessageRole::User,
+                    content: "First prompt: diagnose import noise.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-2".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "First reply: I will inspect the importers.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-3".to_owned(),
+                    role: MessageRole::User,
+                    content: "Middle prompt that should not be resumed.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-4".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Middle reply that should not be resumed.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-5".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "exec_command: cargo test -p cli-memory-engine".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-6".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "plan: tighten extraction tests".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-7".to_owned(),
+                    role: MessageRole::User,
+                    content: "Latest prompt: implement resume extraction.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-8".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "skill: test-driven-development".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-9".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Latest reply: resume extraction is implemented.".to_owned(),
+                },
+            ],
+        })
+        .expect("transcript should save");
+
+    let hash_id = derive_resume_hash(ProviderKind::Codex, "conv-extract");
+    let bundle = storage
+        .resume_bundle(&hash_id)
+        .expect("resume should query")
+        .expect("resume bundle should exist");
+
+    assert!(bundle.contains("user: First prompt: diagnose import noise."));
+    assert!(bundle.contains("assistant: First reply: I will inspect the importers."));
+    assert!(!bundle.contains("Middle prompt that should not be resumed."));
+    assert!(!bundle.contains("Middle reply that should not be resumed."));
+    assert!(bundle.contains("tool: exec_command: cargo test -p cli-memory-engine"));
+    assert!(bundle.contains("assistant: plan: tighten extraction tests"));
+    assert!(bundle.contains("user: Latest prompt: implement resume extraction."));
+    assert!(bundle.contains("tool: skill: test-driven-development"));
+    assert!(bundle.contains("assistant: Latest reply: resume extraction is implemented."));
+}
+
+#[test]
+fn search_conversations_matches_extracted_conversation_bundles() {
+    let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+    let database_path = tempdir.path().join("engine.sqlite3");
+
+    let storage = Storage::open(&database_path).expect("storage should open");
+    storage
+        .initialize()
+        .expect("schema should initialize successfully");
+
+    storage
+        .save_transcript(&ConversationTranscript {
+            locator: ConversationLocator {
+                provider: ProviderKind::Codex,
+                conversation_id: "conv-search-extract".to_owned(),
+            },
+            messages: vec![
+                TranscriptMessage {
+                    message_id: "msg-1".to_owned(),
+                    role: MessageRole::User,
+                    content: "First prompt: build content extraction.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-2".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "First reply: I will focus on resume.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-3".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "exec_command: cargo test extraction".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-4".to_owned(),
+                    role: MessageRole::User,
+                    content: "Latest prompt: wire conv search to bundles.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-5".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Latest reply: conv search now uses extracted bundles.".to_owned(),
+                },
+            ],
+        })
+        .expect("transcript should save");
+
+    let results = storage
+        .search_conversations("cargo extraction", 10)
+        .expect("search should query");
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("[codex:conv-search-extract]"));
+    assert!(results[0].contains("exec_command: cargo test extraction"));
+    assert!(results[0].contains("Latest reply: conv search now uses extracted bundles."));
+}
+
+#[test]
+fn search_conversations_truncates_unicode_bundles_on_char_boundaries() {
+    let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+    let database_path = tempdir.path().join("engine.sqlite3");
+
+    let storage = Storage::open(&database_path).expect("storage should open");
+    storage
+        .initialize()
+        .expect("schema should initialize successfully");
+
+    storage
+        .save_transcript(&ConversationTranscript {
+            locator: ConversationLocator {
+                provider: ProviderKind::Codex,
+                conversation_id: "conv-unicode".to_owned(),
+            },
+            messages: vec![
+                TranscriptMessage {
+                    message_id: "msg-1".to_owned(),
+                    role: MessageRole::User,
+                    content: "First prompt: unicode truncation search.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-2".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "回答".repeat(400),
+                },
+            ],
+        })
+        .expect("transcript should save");
+
+    let results = storage
+        .search_conversations("unicode", 10)
+        .expect("search should query");
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("[codex:conv-unicode]"));
+    assert!(results[0].ends_with("..."));
 }
