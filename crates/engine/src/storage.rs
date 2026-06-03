@@ -66,8 +66,17 @@ pub struct SourceLocationRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConversationContentLine {
+    message_id: String,
     role: MessageRole,
     content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeSections {
+    pub opening: Vec<MessageRow>,
+    pub signals: Vec<MessageRow>,
+    pub middle: Vec<MessageRow>,
+    pub latest: Vec<MessageRow>,
 }
 
 impl Storage {
@@ -539,51 +548,29 @@ impl Storage {
     }
 
     pub fn resume_bundle(&self, resume_hash: &str) -> Result<Option<String>> {
-        let conversation = self.connection.query_row(
-            "SELECT c.provider, c.conversation_id
-                 FROM conversations c
-                 LEFT JOIN conversation_states cs
-                    ON cs.provider = c.provider AND cs.conversation_id = c.conversation_id
-                 WHERE (c.resume_hash = ?1 OR c.conversation_id = ?1) AND cs.forgotten_at IS NULL",
-            params![resume_hash],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        );
-
-        let (provider, conversation_id) = match conversation {
-            Ok(value) => value,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-            Err(error) => return Err(error).context("failed to load conversation for resume hash"),
+        let Some((_provider, _conversation_id, messages)) =
+            self.load_resume_conversation_messages(resume_hash)?
+        else {
+            return Ok(None);
         };
 
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT role, content
-                 FROM messages
-                 WHERE provider = ?1 AND conversation_id = ?2
-                 ORDER BY id ASC",
-            )
-            .context("failed to prepare resume query")?;
-
-        let rows = statement
-            .query_map(params![&provider, &conversation_id], |row| {
-                let role_slug: String = row.get(0)?;
-                let role = parse_message_role(&role_slug).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
-                })?;
-                Ok(ConversationContentLine {
-                    role,
-                    content: row.get(1)?,
-                })
-            })
-            .context("failed to query resumed messages")?;
-
-        let mut messages = Vec::new();
-        for row in rows {
-            messages.push(row?);
-        }
-
         Ok(render_extracted_conversation_bundle(&messages))
+    }
+
+    pub fn resume_sections(&self, resume_hash: &str) -> Result<Option<ResumeSections>> {
+        let Some((provider, conversation_id, messages)) =
+            self.load_resume_conversation_messages(resume_hash)?
+        else {
+            return Ok(None);
+        };
+
+        let selection = extract_resume_selection(&messages);
+        Ok(Some(ResumeSections {
+            opening: render_message_rows(&provider, &conversation_id, &messages, &selection.opening),
+            signals: render_message_rows(&provider, &conversation_id, &messages, &selection.signals),
+            middle: render_message_rows(&provider, &conversation_id, &messages, &selection.middle),
+            latest: render_message_rows(&provider, &conversation_id, &messages, &selection.latest),
+        }))
     }
 
     pub fn search_conversations(&self, query: &str, limit: usize) -> Result<Vec<String>> {
@@ -634,7 +621,7 @@ impl Storage {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT m.provider, m.conversation_id, m.role, m.content
+                "SELECT m.provider, m.conversation_id, m.message_id, m.role, m.content
                  FROM messages m
                  LEFT JOIN conversation_states cs
                     ON cs.provider = m.provider AND cs.conversation_id = m.conversation_id
@@ -645,16 +632,17 @@ impl Storage {
 
         let rows = statement
             .query_map([], |row| {
-                let role_slug: String = row.get(2)?;
+                let role_slug: String = row.get(3)?;
                 let role = parse_message_role(&role_slug).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error))
+                    rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
                 })?;
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     ConversationContentLine {
+                        message_id: row.get(2)?,
                         role,
-                        content: row.get(3)?,
+                        content: row.get(4)?,
                     },
                 ))
             })
@@ -797,6 +785,82 @@ impl Storage {
     pub fn clear_session(&self, provider: ProviderKind, resume_hash: &str) -> Result<bool> {
         self.delete_history(provider, resume_hash)
     }
+
+    fn load_resume_conversation_messages(
+        &self,
+        resume_hash: &str,
+    ) -> Result<Option<(ProviderKind, String, Vec<ConversationContentLine>)>> {
+        let conversation = self.connection.query_row(
+            "SELECT c.provider, c.conversation_id
+                 FROM conversations c
+                 LEFT JOIN conversation_states cs
+                    ON cs.provider = c.provider AND cs.conversation_id = c.conversation_id
+                 WHERE (c.resume_hash = ?1 OR c.conversation_id = ?1) AND cs.forgotten_at IS NULL",
+            params![resume_hash],
+            |row| {
+                let provider_slug: String = row.get(0)?;
+                let provider = ProviderKind::from_slug(&provider_slug).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+                })?;
+                Ok((provider, row.get::<_, String>(1)?))
+            },
+        );
+
+        let (provider, conversation_id) = match conversation {
+            Ok(value) => value,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(error) => return Err(error).context("failed to load conversation for resume hash"),
+        };
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT message_id, role, content
+                 FROM messages
+                 WHERE provider = ?1 AND conversation_id = ?2
+                 ORDER BY id ASC",
+            )
+            .context("failed to prepare resume query")?;
+
+        let rows = statement
+            .query_map(params![provider.as_slug(), &conversation_id], |row| {
+                let role_slug: String = row.get(1)?;
+                let role = parse_message_role(&role_slug).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                })?;
+                Ok(ConversationContentLine {
+                    message_id: row.get(0)?,
+                    role,
+                    content: row.get(2)?,
+                })
+            })
+            .context("failed to query resumed messages")?;
+
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+
+        Ok(Some((provider, conversation_id, messages)))
+    }
+}
+
+fn render_message_rows(
+    provider: &ProviderKind,
+    conversation_id: &str,
+    messages: &[ConversationContentLine],
+    indices: &[usize],
+) -> Vec<MessageRow> {
+    indices
+        .iter()
+        .map(|index| MessageRow {
+            provider: *provider,
+            conversation_id: conversation_id.to_owned(),
+            message_id: messages[*index].message_id.clone(),
+            role: messages[*index].role,
+            content: messages[*index].content.clone(),
+        })
+        .collect()
 }
 
 fn parse_updated_at(value: String) -> rusqlite::Result<DateTime<Utc>> {
@@ -819,7 +883,7 @@ fn message_role_slug(role: MessageRole) -> &'static str {
 }
 
 fn render_extracted_conversation_bundle(messages: &[ConversationContentLine]) -> Option<String> {
-    let selected = extracted_message_indices(messages);
+    let selected = extract_resume_selection(messages).selected;
     if selected.is_empty() {
         return None;
     }
@@ -837,10 +901,22 @@ fn render_extracted_conversation_bundle(messages: &[ConversationContentLine]) ->
     )
 }
 
-fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize> {
+struct ResumeSelection {
+    opening: Vec<usize>,
+    signals: Vec<usize>,
+    middle: Vec<usize>,
+    latest: Vec<usize>,
+    selected: Vec<usize>,
+}
+
+fn extract_resume_selection(messages: &[ConversationContentLine]) -> ResumeSelection {
+    let mut opening = Vec::new();
+    let mut latest = Vec::new();
+    let mut signal_indices = BTreeSet::new();
     let mut selected = BTreeSet::new();
 
     if let Some(first_user) = messages.iter().position(is_resume_user_message) {
+        opening.push(first_user);
         selected.insert(first_user);
         if let Some(first_reply) = messages
             .iter()
@@ -848,6 +924,7 @@ fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize>
             .skip(first_user + 1)
             .find_map(|(index, message)| is_resume_assistant_message(message).then_some(index))
         {
+            opening.push(first_reply);
             selected.insert(first_reply);
         }
     }
@@ -864,6 +941,7 @@ fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize>
             .unwrap_or(last_user);
         for index in last_user..=latest_end {
             if !is_extraction_noise_message(&messages[index]) {
+                latest.push(index);
                 selected.insert(index);
             }
         }
@@ -871,11 +949,37 @@ fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize>
 
     for (index, message) in messages.iter().enumerate() {
         if is_signal_message(message) {
+            signal_indices.insert(index);
             selected.insert(index);
         }
     }
 
-    selected.into_iter().collect()
+    let opening_set = opening.iter().copied().collect::<BTreeSet<_>>();
+    let latest_set = latest.iter().copied().collect::<BTreeSet<_>>();
+    let signals = signal_indices
+        .into_iter()
+        .filter(|index| !opening_set.contains(index) && !latest_set.contains(index))
+        .collect::<Vec<_>>();
+    let signals_set = signals.iter().copied().collect::<BTreeSet<_>>();
+    let middle = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            (!is_extraction_noise_message(message)
+                && !opening_set.contains(&index)
+                && !latest_set.contains(&index)
+                && !signals_set.contains(&index))
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+
+    ResumeSelection {
+        opening,
+        signals,
+        middle,
+        latest,
+        selected: selected.into_iter().collect(),
+    }
 }
 
 fn is_resume_user_message(message: &ConversationContentLine) -> bool {

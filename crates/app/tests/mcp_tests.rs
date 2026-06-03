@@ -212,3 +212,74 @@ fn save_turn_and_resume_round_trip() {
     assert!(bundle.contains("user: hello"));
     assert!(bundle.contains("assistant: world"));
 }
+
+#[test]
+fn resume_conversation_includes_middle_context_bundle() {
+    let tempdir = tempfile::tempdir().expect("temporary directory should be created");
+    let database_path = tempdir.path().join("engine.sqlite3");
+    let storage = Storage::open(&database_path).expect("storage should open");
+    storage.initialize().expect("schema should initialize");
+
+    storage
+        .save_transcript(&ConversationTranscript {
+            locator: ConversationLocator {
+                provider: ProviderKind::Codex,
+                conversation_id: "conv-middle".to_owned(),
+            },
+            messages: vec![
+                TranscriptMessage {
+                    message_id: "m1".to_owned(),
+                    role: MessageRole::User,
+                    content: "First prompt: wire resume output.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m2".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "First reply: I will inspect the current flow.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m3".to_owned(),
+                    role: MessageRole::User,
+                    content: "Middle prompt: use context bundle for the skipped middle discussion."
+                        .to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m4".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Middle reply: the context bundle should retrieve the middle discussion."
+                        .to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m5".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "exec_command: cargo test -p cli-memory-app".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m6".to_owned(),
+                    role: MessageRole::User,
+                    content: "Latest prompt: finish resume with middle context.".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "m7".to_owned(),
+                    role: MessageRole::Assistant,
+                    content: "Latest reply: resume now includes middle context.".to_owned(),
+                },
+            ],
+        })
+        .expect("transcript should save");
+
+    let hash_id = cli_memory_core::derive_resume_hash(ProviderKind::Codex, "conv-middle");
+    let resumed = cli_memory_app::mcp::resume_conversation(&database_path, &hash_id)
+        .expect("resume should load");
+
+    assert_eq!(resumed["status"], "ok");
+    let bundle = resumed["bundle"].as_str().expect("bundle should be a string");
+    assert!(bundle.contains("user: First prompt: wire resume output."));
+    assert!(bundle.contains("assistant: First reply: I will inspect the current flow."));
+    assert!(bundle.contains("tool: exec_command: cargo test -p cli-memory-app"));
+    assert!(bundle.contains("middle_context:"));
+    assert!(bundle.contains("[codex:conv-middle] user: Middle prompt: use context bundle for the skipped middle discussion."));
+    assert!(bundle.contains("[codex:conv-middle] assistant: Middle reply: the context bundle should retrieve the middle discussion."));
+    assert!(bundle.contains("user: Latest prompt: finish resume with middle context."));
+    assert!(bundle.contains("assistant: Latest reply: resume now includes middle context."));
+}

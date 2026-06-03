@@ -113,8 +113,7 @@ fn main() {
             refresh_runtime_state("resume");
             let storage = Storage::open(configured_db_path().expect("db path should resolve"))
                 .expect("storage should open");
-            match storage
-                .resume_bundle(&hash_id)
+            match mcp::render_resume_bundle(&storage, &hash_id)
                 .expect("resume query should succeed")
             {
                 Some(bundle) => println!("{bundle}"),

@@ -334,6 +334,10 @@ fn resume_bundle_extracts_opening_latest_and_signal_messages() {
         .resume_bundle(&hash_id)
         .expect("resume should query")
         .expect("resume bundle should exist");
+    let sections = storage
+        .resume_sections(&hash_id)
+        .expect("resume sections should query")
+        .expect("resume sections should exist");
 
     assert!(!bundle.contains("AGENTS.md instructions"));
     assert!(!bundle.contains("<environment_context>"));
@@ -348,6 +352,19 @@ fn resume_bundle_extracts_opening_latest_and_signal_messages() {
     assert!(bundle.contains("user: Latest prompt: implement resume extraction."));
     assert!(bundle.contains("tool: skill: test-driven-development"));
     assert!(bundle.contains("assistant: Latest reply: resume extraction is implemented."));
+
+    assert_eq!(sections.opening.len(), 2);
+    assert_eq!(sections.signals.len(), 2);
+    assert_eq!(sections.middle.len(), 2);
+    assert_eq!(sections.latest.len(), 3);
+    assert_eq!(
+        sections.middle[0].content,
+        "Middle prompt that should not be resumed."
+    );
+    assert_eq!(
+        sections.middle[1].content,
+        "Middle reply that should not be resumed."
+    );
 }
 
 #[test]

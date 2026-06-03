@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use cli_memory_core::{ProviderKind, models::MessageRole};
-use cli_memory_engine::{Embedder, RetrievalService, Storage};
+use cli_memory_engine::{Embedder, MessageRow, ResumeSections, RetrievalService, Storage};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -19,6 +19,8 @@ use crate::{
     bootstrap::{configured_db_path, configured_home, run_refresh},
     doctor,
 };
+
+const RESUME_MIDDLE_CONTEXT_BUDGET: usize = 1200;
 
 pub fn health_check(status: &crate::doctor::DoctorStatus) -> Value {
     json!({
@@ -148,7 +150,7 @@ fn auto_refresh_on_startup() -> Result<()> {
 
 pub fn resume_conversation(db_path: impl AsRef<Path>, hash_id: &str) -> Result<Value> {
     let storage = Storage::open(db_path)?;
-    let bundle = storage.resume_bundle(hash_id)?;
+    let bundle = render_resume_bundle(&storage, hash_id)?;
     Ok(json!({
         "status": if bundle.is_some() { "ok" } else { "not_found" },
         "hash_id": hash_id,
@@ -182,6 +184,102 @@ pub fn get_recent_history(db_path: impl AsRef<Path>, limit: usize) -> Result<Val
             })
         }).collect::<Vec<_>>(),
     }))
+}
+
+pub fn render_resume_bundle(storage: &Storage, hash_id: &str) -> Result<Option<String>> {
+    let Some(sections) = storage.resume_sections(hash_id)? else {
+        return Ok(None);
+    };
+
+    let mut parts = Vec::new();
+    let opening = render_resume_rows(&sections.opening);
+    if !opening.is_empty() {
+        parts.push(opening);
+    }
+
+    let signals = render_resume_rows(&sections.signals);
+    if !signals.is_empty() {
+        parts.push(signals);
+    }
+
+    if let Some(middle_context) = build_resume_middle_context(&sections)? {
+        parts.push(format!("middle_context:\n{middle_context}"));
+    }
+
+    let latest = render_resume_rows(&sections.latest);
+    if !latest.is_empty() {
+        parts.push(latest);
+    }
+
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("\n\n")))
+    }
+}
+
+fn build_resume_middle_context(sections: &ResumeSections) -> Result<Option<String>> {
+    if sections.middle.is_empty() {
+        return Ok(None);
+    }
+
+    let query = build_resume_middle_context_query(sections);
+    let mut service = RetrievalService::hashing(128)?;
+    for row in &sections.middle {
+        service.ingest_text(
+            row.provider.as_slug(),
+            &row.conversation_id,
+            &format!("{}: {}", message_role_slug(row.role), row.content),
+        )?;
+    }
+
+    let value = context_bundle_with_service(&service, &query, RESUME_MIDDLE_CONTEXT_BUDGET)?;
+    let bundle = value["bundle"].as_str().unwrap_or_default().trim().to_owned();
+    if bundle.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(bundle))
+    }
+}
+
+fn build_resume_middle_context_query(sections: &ResumeSections) -> String {
+    let mut parts = Vec::new();
+    if let Some(first_user) = sections.opening.iter().find(|row| row.role == MessageRole::User) {
+        parts.push(first_user.content.clone());
+    }
+    if let Some(last_user) = sections.latest.iter().rev().find(|row| row.role == MessageRole::User)
+    {
+        if parts.last() != Some(&last_user.content) {
+            parts.push(last_user.content.clone());
+        }
+    }
+    if parts.is_empty() {
+        sections
+            .middle
+            .iter()
+            .take(4)
+            .map(|row| row.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn render_resume_rows(rows: &[MessageRow]) -> String {
+    rows.iter()
+        .map(|row| format!("{}: {}", message_role_slug(row.role), row.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn message_role_slug(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
+    }
 }
 
 pub fn search_history(db_path: impl AsRef<Path>, query: &str, limit: usize) -> Result<Value> {
@@ -566,7 +664,7 @@ impl CliMemoryMcpServer {
 
 #[tool_handler(
     name = "cli-memory",
-    version = "0.2.6",
+    version = "0.3.0",
     instructions = "Local cross-CLI memory retrieval server."
 )]
 impl ServerHandler for CliMemoryMcpServer {}
