@@ -70,3 +70,36 @@ fn codex_importer_filters_noise_and_extracts_tools() {
     assert_eq!(transcript.messages[4].role, MessageRole::Tool);
     assert_eq!(transcript.messages[4].content, "apply_patch");
 }
+
+#[test]
+fn codex_importer_filters_agents_boilerplate_skill_reads_and_write_stdin() {
+    let dir = tempfile::tempdir().expect("temporary directory should be created");
+    let path = dir.path().join("codex-filtered.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-filtered-1\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /Users/aminovsky\\n<INSTRUCTIONS>noise</INSTRUCTIONS>\\n<environment_context>noise</environment_context>\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Real prompt.\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Real reply.\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"write_stdin\",\"arguments\":\"{}\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"cat /Users/aminovsky/.agents/skills/test-driven-development/SKILL.md\\\"}\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"cargo test -p cli-memory-engine\\\"}\"}}\n"
+        ),
+    )
+    .expect("fixture should be written");
+
+    let transcript = import_codex(&path).expect("Codex temp fixture should import");
+
+    assert_eq!(transcript.conversation_id, "codex-filtered-1");
+    assert_eq!(transcript.messages.len(), 3);
+    assert_eq!(transcript.messages[0].role, MessageRole::User);
+    assert_eq!(transcript.messages[0].content, "Real prompt.");
+    assert_eq!(transcript.messages[1].role, MessageRole::Assistant);
+    assert_eq!(transcript.messages[1].content, "Real reply.");
+    assert_eq!(transcript.messages[2].role, MessageRole::Tool);
+    assert_eq!(
+        transcript.messages[2].content,
+        "exec_command: cargo test -p cli-memory-engine"
+    );
+}

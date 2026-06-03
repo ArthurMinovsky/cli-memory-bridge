@@ -266,6 +266,11 @@ fn resume_bundle_extracts_opening_latest_and_signal_messages() {
             },
             messages: vec![
                 TranscriptMessage {
+                    message_id: "msg-0".to_owned(),
+                    role: MessageRole::User,
+                    content: "# AGENTS.md instructions for /Users/aminovsky\n<INSTRUCTIONS>noise</INSTRUCTIONS>\n<environment_context>noise</environment_context>".to_owned(),
+                },
+                TranscriptMessage {
                     message_id: "msg-1".to_owned(),
                     role: MessageRole::User,
                     content: "First prompt: diagnose import noise.".to_owned(),
@@ -292,21 +297,31 @@ fn resume_bundle_extracts_opening_latest_and_signal_messages() {
                 },
                 TranscriptMessage {
                     message_id: "msg-6".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "exec_command: cat /Users/aminovsky/.agents/skills/test-driven-development/SKILL.md".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-7".to_owned(),
+                    role: MessageRole::Tool,
+                    content: "write_stdin: write_stdin".to_owned(),
+                },
+                TranscriptMessage {
+                    message_id: "msg-8".to_owned(),
                     role: MessageRole::Assistant,
                     content: "plan: tighten extraction tests".to_owned(),
                 },
                 TranscriptMessage {
-                    message_id: "msg-7".to_owned(),
+                    message_id: "msg-9".to_owned(),
                     role: MessageRole::User,
                     content: "Latest prompt: implement resume extraction.".to_owned(),
                 },
                 TranscriptMessage {
-                    message_id: "msg-8".to_owned(),
+                    message_id: "msg-10".to_owned(),
                     role: MessageRole::Tool,
                     content: "skill: test-driven-development".to_owned(),
                 },
                 TranscriptMessage {
-                    message_id: "msg-9".to_owned(),
+                    message_id: "msg-11".to_owned(),
                     role: MessageRole::Assistant,
                     content: "Latest reply: resume extraction is implemented.".to_owned(),
                 },
@@ -320,11 +335,15 @@ fn resume_bundle_extracts_opening_latest_and_signal_messages() {
         .expect("resume should query")
         .expect("resume bundle should exist");
 
+    assert!(!bundle.contains("AGENTS.md instructions"));
+    assert!(!bundle.contains("<environment_context>"));
     assert!(bundle.contains("user: First prompt: diagnose import noise."));
     assert!(bundle.contains("assistant: First reply: I will inspect the importers."));
     assert!(!bundle.contains("Middle prompt that should not be resumed."));
     assert!(!bundle.contains("Middle reply that should not be resumed."));
     assert!(bundle.contains("tool: exec_command: cargo test -p cli-memory-engine"));
+    assert!(!bundle.contains("SKILL.md"));
+    assert!(!bundle.contains("write_stdin"));
     assert!(bundle.contains("assistant: plan: tighten extraction tests"));
     assert!(bundle.contains("user: Latest prompt: implement resume extraction."));
     assert!(bundle.contains("tool: skill: test-driven-development"));

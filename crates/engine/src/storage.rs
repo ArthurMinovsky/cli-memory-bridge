@@ -827,6 +827,7 @@ fn render_extracted_conversation_bundle(messages: &[ConversationContentLine]) ->
     Some(
         selected
             .into_iter()
+            .filter(|index| !is_extraction_noise_message(&messages[*index]))
             .map(|index| {
                 let message = &messages[index];
                 format!("{}: {}", message_role_slug(message.role), message.content)
@@ -839,36 +840,32 @@ fn render_extracted_conversation_bundle(messages: &[ConversationContentLine]) ->
 fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize> {
     let mut selected = BTreeSet::new();
 
-    if let Some(first_user) = messages
-        .iter()
-        .position(|message| message.role == MessageRole::User)
-    {
+    if let Some(first_user) = messages.iter().position(is_resume_user_message) {
         selected.insert(first_user);
         if let Some(first_reply) = messages
             .iter()
             .enumerate()
             .skip(first_user + 1)
-            .find_map(|(index, message)| (message.role == MessageRole::Assistant).then_some(index))
+            .find_map(|(index, message)| is_resume_assistant_message(message).then_some(index))
         {
             selected.insert(first_reply);
         }
     }
 
-    if let Some(last_user) = messages
-        .iter()
-        .rposition(|message| message.role == MessageRole::User)
-    {
+    if let Some(last_user) = messages.iter().rposition(is_resume_user_message) {
         let latest_end = messages
             .iter()
             .enumerate()
             .skip(last_user + 1)
             .filter_map(|(index, message)| {
-                (message.role == MessageRole::Assistant).then_some(index)
+                is_resume_assistant_message(message).then_some(index)
             })
             .last()
             .unwrap_or(last_user);
         for index in last_user..=latest_end {
-            selected.insert(index);
+            if !is_extraction_noise_message(&messages[index]) {
+                selected.insert(index);
+            }
         }
     }
 
@@ -881,13 +878,58 @@ fn extracted_message_indices(messages: &[ConversationContentLine]) -> Vec<usize>
     selected.into_iter().collect()
 }
 
+fn is_resume_user_message(message: &ConversationContentLine) -> bool {
+    message.role == MessageRole::User && !is_extraction_noise_message(message)
+}
+
+fn is_resume_assistant_message(message: &ConversationContentLine) -> bool {
+    message.role == MessageRole::Assistant && !is_extraction_noise_message(message)
+}
+
 fn is_signal_message(message: &ConversationContentLine) -> bool {
+    if is_extraction_noise_message(message) {
+        return false;
+    }
+
     match message.role {
         MessageRole::Tool => true,
         MessageRole::System | MessageRole::User | MessageRole::Assistant => {
             is_signal_content(&message.content)
         }
     }
+}
+
+fn is_extraction_noise_message(message: &ConversationContentLine) -> bool {
+    match message.role {
+        MessageRole::Tool => is_noise_tool_content(&message.content),
+        MessageRole::System | MessageRole::User => is_context_boilerplate(&message.content),
+        MessageRole::Assistant => false,
+    }
+}
+
+fn is_context_boilerplate(content: &str) -> bool {
+    let normalized = content.trim_start();
+    normalized.starts_with("# AGENTS.md instructions")
+        || normalized.starts_with("AGENTS.md instructions")
+        || normalized.starts_with("<environment_context>")
+        || (normalized.contains("<INSTRUCTIONS>")
+            && normalized.contains("</INSTRUCTIONS>")
+            && normalized.contains("<environment_context>"))
+}
+
+fn is_noise_tool_content(content: &str) -> bool {
+    let normalized = content.trim().to_lowercase();
+    normalized == "write_stdin"
+        || normalized.starts_with("write_stdin:")
+        || is_skill_file_read(&normalized)
+}
+
+fn is_skill_file_read(normalized: &str) -> bool {
+    normalized.contains("skill.md")
+        && (normalized.contains("/skills/")
+            || normalized.contains(".agents/skills")
+            || normalized.contains(".codex/skills")
+            || normalized.contains(".claude/skills"))
 }
 
 fn is_signal_content(content: &str) -> bool {

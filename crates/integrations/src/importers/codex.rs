@@ -57,6 +57,12 @@ pub fn import_codex(path: impl AsRef<Path>) -> Result<ImportedTranscript> {
                             continue;
                         }
 
+                        if matches!(role, MessageRole::User | MessageRole::System)
+                            && is_context_boilerplate(&text)
+                        {
+                            continue;
+                        }
+
                         messages.push(TranscriptMessage {
                             message_id: format!("msg-{}", messages.len() + 1),
                             role,
@@ -143,12 +149,21 @@ fn summarize_codex_tool(name: &str, arguments: Option<&Value>) -> String {
     };
 
     match name {
-        "exec_command" => parsed
-            .get("cmd")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        "apply_patch" | "write_stdin" | "send_input" => name.to_owned(),
+        "exec_command" => {
+            let command = parsed
+                .get("cmd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if is_noise_tool_content(&command) {
+                String::new()
+            } else {
+                command
+            }
+        }
+        "apply_patch" => name.to_owned(),
+        "write_stdin" => String::new(),
+        "send_input" => name.to_owned(),
         "spawn_agent" | "wait_agent" | "close_agent" => {
             let id = parsed
                 .get("agent_id")
@@ -181,6 +196,31 @@ fn summarize_codex_tool(name: &str, arguments: Option<&Value>) -> String {
             .unwrap_or_default()
             .to_owned(),
     }
+}
+
+fn is_context_boilerplate(content: &str) -> bool {
+    let normalized = content.trim_start();
+    normalized.starts_with("# AGENTS.md instructions")
+        || normalized.starts_with("AGENTS.md instructions")
+        || normalized.starts_with("<environment_context>")
+        || (normalized.contains("<INSTRUCTIONS>")
+            && normalized.contains("</INSTRUCTIONS>")
+            && normalized.contains("<environment_context>"))
+}
+
+fn is_noise_tool_content(content: &str) -> bool {
+    let normalized = content.trim().to_lowercase();
+    normalized == "write_stdin"
+        || normalized.starts_with("write_stdin:")
+        || is_skill_file_read(&normalized)
+}
+
+fn is_skill_file_read(normalized: &str) -> bool {
+    normalized.contains("skill.md")
+        && (normalized.contains("/skills/")
+            || normalized.contains(".agents/skills")
+            || normalized.contains(".codex/skills")
+            || normalized.contains(".claude/skills"))
 }
 
 fn path_stem(path: &Path) -> String {
