@@ -664,7 +664,7 @@ impl CliMemoryMcpServer {
 
 #[tool_handler(
     name = "cli-memory",
-    version = "0.3.0",
+    version = "0.4.0",
     instructions = "Local cross-CLI memory retrieval server."
 )]
 impl ServerHandler for CliMemoryMcpServer {}
@@ -710,8 +710,23 @@ fn kill_orphaned_instances() {
     }
 }
 
-pub fn serve_stdio() -> Result<()> {
-    kill_orphaned_instances();
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServeMode {
+    Stdio,
+    Shared,
+}
+
+impl ServeMode {
+    fn enforces_singleton(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+}
+
+fn serve(mode: ServeMode) -> Result<()> {
+    if mode.enforces_singleton() {
+        kill_orphaned_instances();
+    }
+
     auto_refresh_on_startup()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -742,6 +757,14 @@ pub fn serve_stdio() -> Result<()> {
         service.waiting().await?;
         Ok(())
     })
+}
+
+pub fn serve_stdio() -> Result<()> {
+    serve(ServeMode::Stdio)
+}
+
+pub fn serve_shared() -> Result<()> {
+    serve(ServeMode::Shared)
 }
 
 fn render_json(value: Value) -> std::result::Result<String, ErrorData> {
@@ -1094,5 +1117,11 @@ mod tests {
         server_task
             .await
             .expect("server task should join after cancellation");
+    }
+
+    #[test]
+    fn serve_mode_only_enforces_singleton_for_shared_mode() {
+        assert!(!ServeMode::Stdio.enforces_singleton());
+        assert!(ServeMode::Shared.enforces_singleton());
     }
 }

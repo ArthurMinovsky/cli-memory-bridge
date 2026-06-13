@@ -1,5 +1,5 @@
 use chrono::Utc;
-use cli_memory_core::{ProviderKind, derive_resume_hash};
+use cli_memory_core::{derive_resume_hash, ProviderKind};
 use cli_memory_engine::{Checkpoint, Storage};
 use std::time::Duration;
 
@@ -902,6 +902,87 @@ fn serve_auto_refreshes_imports_on_startup() {
     let _ = child.wait();
 
     assert!(imported, "serve startup should auto-refresh imports");
+}
+
+#[test]
+fn serve_stdio_instances_can_coexist_without_killing_each_other() {
+    let home = tempfile::tempdir().expect("temporary directory should be created");
+    let data_dir = tempfile::tempdir().expect("temporary data directory should be created");
+    let model_dir = tempfile::tempdir().expect("temporary model directory should be created");
+    let copilot_session = home
+        .path()
+        .join(".copilot/session-state/serve-coexistence/events.jsonl");
+
+    std::fs::create_dir_all(home.path().join(".copilot/session-state/serve-coexistence"))
+        .expect("Copilot session directory should be created");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/copilot/minimal-session.jsonl"
+        ),
+        &copilot_session,
+    )
+    .expect("Copilot fixture should be copied");
+
+    let mut first = std::process::Command::new(env!("CARGO_BIN_EXE_cmb"))
+        .arg("serve")
+        .env("CLI_MEMORY_HOME", home.path())
+        .env("CLI_MEMORY_DATA_DIR", data_dir.path())
+        .env("CLI_MEMORY_MODEL_PATH", model_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("first serve should start");
+
+    let db_path = data_dir.path().join("db.sqlite3");
+    let mut imported = false;
+    for _ in 0..50 {
+        if let Ok(storage) = Storage::open(&db_path) {
+            let conversations = storage
+                .count_conversations()
+                .expect("conversations should count");
+            let messages = storage.count_messages().expect("messages should count");
+            if conversations == 1 && messages == 2 {
+                imported = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(imported, "first serve startup should auto-refresh imports");
+
+    let mut second = std::process::Command::new(env!("CARGO_BIN_EXE_cmb"))
+        .arg("serve")
+        .env("CLI_MEMORY_HOME", home.path())
+        .env("CLI_MEMORY_DATA_DIR", data_dir.path())
+        .env("CLI_MEMORY_MODEL_PATH", model_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("second serve should start");
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        first
+            .try_wait()
+            .expect("first serve status should be readable")
+            .is_none(),
+        "starting a second stdio server must not kill the first"
+    );
+
+    let pid_file = data_dir.path().join("server.pid");
+
+    let _ = first.kill();
+    let _ = second.kill();
+    let _ = first.wait();
+    let _ = second.wait();
+
+    assert!(
+        !pid_file.exists(),
+        "stdio shutdown should not leave singleton residue"
+    );
 }
 
 #[test]
